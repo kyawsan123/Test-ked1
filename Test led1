@@ -1,0 +1,284 @@
+/*
+  LED Timer Dimmer with hd44780 Library
+  - Manual Mode: Potentiometer ဖြင့် LED အလင်းရောင် ချိန်ညှိနိုင်
+  - Timer Mode: HH:MM အချိန်သတ်မှတ်နိုင်၊ အချိန်ပြည့်ပါက LED တစ်ခါတည်းပိတ်
+  - Digit-by-Digit အချိန်ရွေးချယ်ခြင်း
+  - LCD Display: Mode, Brightness %, Timer Setup, Remaining Time ပြသခြင်း
+*/
+
+#include <Wire.h>
+#include <hd44780.h>
+#include <hd44780ioClass/hd44780_I2Cexp.h> // I2C expander အတွက်
+
+// Pin Definitions
+const int ledPin = 9;
+const int potPin = A0;
+const int btnUp = 2;
+const int btnDown = 3;
+const int btnSelect = 4;
+
+// LCD Object Declaration
+hd44780_I2Cexp lcd;  // I2C address ကို auto-detect လုပ်ပေးမည်
+
+// Program Modes
+enum AppMode { MANUAL, TIMER_SETUP, TIMER_RUNNING };
+AppMode currentMode = MANUAL;
+
+// Timer Variables
+unsigned long timerEndMillis = 0;
+int setHours = 0;
+int setMinutes = 1;       // default 1 minute
+int remainingSeconds = 0;
+
+// For HH:MM Digit Selection (4 digits)
+int digits[4] = {0, 0, 0, 1};
+int currentDigitIndex = 0;
+unsigned long lastBlinkTime = 0;
+bool showCursor = true;
+
+// Button Debouncing
+unsigned long lastDebounceTime = 0;
+const int debounceDelay = 50;
+bool lastUpState = HIGH, lastDownState = HIGH, lastSelectState = HIGH;
+
+// For Smooth Potentiometer Reading
+int lastPotValue = -1;
+int lastDisplayBrightness = -1;   // manual mode တွင် LCD update လုပ်ရန်
+
+// LCD Update Rate Limiting
+unsigned long lastLcdUpdate = 0;
+const int lcdUpdateInterval = 300;  // ms (timer mode အတွက်)
+
+void setup() {
+  // Pin Modes
+  pinMode(ledPin, OUTPUT);
+  pinMode(btnUp, INPUT_PULLUP);
+  pinMode(btnDown, INPUT_PULLUP);
+  pinMode(btnSelect, INPUT_PULLUP);
+
+  // I2C Clock Speed (100kHz သည် ပိုမိုတည်ငြိမ်သည်)
+  Wire.setClock(100000);
+
+  // LCD Initialization
+  lcd.begin(16, 2);
+  lcd.backlight();
+  lcd.noCursor();
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("LED Timer Dimmer");
+  lcd.setCursor(0, 1);
+  lcd.print("v2.0 (hd44780)");
+  delay(2000);
+  updateLCD();
+}
+
+void loop() {
+  readButtons();
+
+  switch (currentMode) {
+    case MANUAL:
+      handleManualMode();
+      break;
+    case TIMER_SETUP:
+      handleTimerSetup();
+      break;
+    case TIMER_RUNNING:
+      handleTimerRunning();
+      break;
+  }
+
+  // LCD update rate limiting (Timer mode အတွက်)
+  if (currentMode != MANUAL) {
+    if (millis() - lastLcdUpdate >= lcdUpdateInterval) {
+      lastLcdUpdate = millis();
+      updateLCD();
+    }
+  } else {
+    // Manual mode: Brightness ပြောင်းမှသာ LCD update လုပ်မည်
+    int currentBrightness = map(analogRead(potPin), 0, 1023, 0, 100);
+    if (currentBrightness != lastDisplayBrightness) {
+      lastDisplayBrightness = currentBrightness;
+      updateLCD();
+    }
+  }
+}
+
+void readButtons() {
+  bool up = digitalRead(btnUp);
+  bool down = digitalRead(btnDown);
+  bool sel = digitalRead(btnSelect);
+  unsigned long now = millis();
+
+  if (now - lastDebounceTime < debounceDelay) {
+    lastUpState = up; lastDownState = down; lastSelectState = sel;
+    return;
+  }
+
+  // SELECT Button Logic
+  if (sel == LOW && lastSelectState == HIGH) {
+    if (currentMode == MANUAL) {
+      // Enter Timer Setup Mode
+      currentMode = TIMER_SETUP;
+      currentDigitIndex = 0;
+      digits[0] = setHours / 10;
+      digits[1] = setHours % 10;
+      digits[2] = setMinutes / 10;
+      digits[3] = setMinutes % 10;
+      lastBlinkTime = millis();
+      showCursor = true;
+      lcd.noCursor(); // cursor blinking ကို handleTimerSetup တွင် ပြန်ဖွင့်မည်
+      updateLCD();
+    }
+    else if (currentMode == TIMER_SETUP) {
+      if (currentDigitIndex < 3) {
+        currentDigitIndex++;
+      } else {
+        // Start Timer
+        setHours = digits[0] * 10 + digits[1];
+        setMinutes = digits[2] * 10 + digits[3];
+        if (setHours == 0 && setMinutes == 0) setMinutes = 1; // အနည်းဆုံး 1 မိနစ်
+        unsigned long durationMs = ((unsigned long)setHours * 3600 + setMinutes * 60) * 1000;
+        timerEndMillis = millis() + durationMs;
+        currentMode = TIMER_RUNNING;
+        analogWrite(ledPin, 255);   // LED အပြည့်အလင်း
+        lcd.noCursor();
+        updateLCD();
+      }
+    }
+    else if (currentMode == TIMER_RUNNING) {
+      // Cancel Timer and Return to Manual Mode
+      currentMode = MANUAL;
+      analogWrite(ledPin, map(analogRead(potPin), 0, 1023, 0, 255));
+      lastDisplayBrightness = -1;   // manual mode display ကို refresh လုပ်ရန်
+      updateLCD();
+    }
+    lastDebounceTime = now;
+  }
+
+  // UP Button Logic (Timer Setup Mode only)
+  if (up == LOW && lastUpState == HIGH && currentMode == TIMER_SETUP) {
+    incrementDigit(true);
+    lastDebounceTime = now;
+    updateLCD();
+  }
+
+  // DOWN Button Logic (Timer Setup Mode only)
+  if (down == LOW && lastDownState == HIGH && currentMode == TIMER_SETUP) {
+    incrementDigit(false);
+    lastDebounceTime = now;
+    updateLCD();
+  }
+
+  lastUpState = up;
+  lastDownState = down;
+  lastSelectState = sel;
+}
+
+void incrementDigit(bool up) {
+  int val = digits[currentDigitIndex];
+  if (up) val++;
+  else val--;
+
+  // Digit Constraints per Position
+  switch (currentDigitIndex) {
+    case 0: // Hour Tens (0-2)
+      val = constrain(val, 0, 2);
+      break;
+    case 1: // Hour Units (0-3 if hour tens is 2, else 0-9)
+      if (digits[0] == 2) val = constrain(val, 0, 3);
+      else val = constrain(val, 0, 9);
+      break;
+    case 2: // Minute Tens (0-5)
+      val = constrain(val, 0, 5);
+      break;
+    case 3: // Minute Units (0-9)
+      val = constrain(val, 0, 9);
+      break;
+  }
+  digits[currentDigitIndex] = val;
+
+  // Update setHours & setMinutes
+  setHours = digits[0] * 10 + digits[1];
+  setMinutes = digits[2] * 10 + digits[3];
+  if (setHours > 23) setHours = 23;
+  if (setMinutes > 59) setMinutes = 59;
+}
+
+void handleManualMode() {
+  int potValue = analogRead(potPin);
+  if (abs(potValue - lastPotValue) > 2) { // potentiometer noise ကို လျှော့ချရန်
+    int brightness = map(potValue, 0, 1023, 0, 255);
+    analogWrite(ledPin, brightness);
+    lastPotValue = potValue;
+    // LCD update ကို main loop မှ လုပ်ဆောင်မည်
+  }
+}
+
+void handleTimerSetup() {
+  // Cursor Blinking (500ms interval)
+  if (millis() - lastBlinkTime > 500) {
+    showCursor = !showCursor;
+    lastBlinkTime = millis();
+  }
+
+  if (showCursor) {
+    int cursorCol = (currentDigitIndex < 2) ? currentDigitIndex : currentDigitIndex + 1;
+    lcd.setCursor(cursorCol, 1);
+    lcd.cursor();
+  } else {
+    lcd.noCursor();
+  }
+}
+
+void handleTimerRunning() {
+  if (millis() >= timerEndMillis) {
+    // Time's Up: Turn LED Off Immediately
+    analogWrite(ledPin, 0);
+    currentMode = MANUAL;
+    lastDisplayBrightness = -1;
+    updateLCD();
+  } else {
+    remainingSeconds = (timerEndMillis - millis()) / 1000;
+    analogWrite(ledPin, 255); // LED အပြည့်အလင်း
+  }
+}
+
+void updateLCD() {
+  lcd.clear(); // clear once per update
+
+  switch (currentMode) {
+    case MANUAL:
+      lcd.setCursor(0, 0);
+      lcd.print("Manual Mode     ");
+      lcd.setCursor(0, 1);
+      int brightPercent = map(analogRead(potPin), 0, 1023, 0, 100);
+      lcd.print("Bright: ");
+      lcd.print(brightPercent);
+      lcd.print("%     ");
+      break;
+
+    case TIMER_SETUP:
+      lcd.setCursor(0, 0);
+      lcd.print("Set Timer HH:MM ");
+      lcd.setCursor(0, 1);
+      char buf[6];
+      sprintf(buf, "%02d:%02d", setHours, setMinutes);
+      lcd.print(buf);
+      lcd.print("    ");
+      break;
+
+    case TIMER_RUNNING:
+      lcd.setCursor(0, 0);
+      lcd.print("Timer Running   ");
+      lcd.setCursor(0, 1);
+      int hrs = remainingSeconds / 3600;
+      int mins = (remainingSeconds % 3600) / 60;
+      int secs = remainingSeconds % 60;
+      char timeBuf[9];
+      sprintf(timeBuf, "%02d:%02d:%02d", hrs, mins, secs);
+      lcd.print("Left: ");
+      lcd.print(timeBuf);
+      lcd.print("     ");
+      break;
+  }
+}
